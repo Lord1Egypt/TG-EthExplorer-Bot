@@ -14,6 +14,7 @@ NETWORK        = os.environ.get("NETWORK", "mainnet")  # mainnet | sepolia | pol
 
 INFURA_URL     = f"https://{NETWORK}.infura.io/v3/{INFURA_KEY}"
 ESCAN_URL      = "https://api.etherscan.io/api"
+ESCAN_WEB      = "https://etherscan.io"
 TG             = f"https://api.telegram.org/bot{TOKEN}"
 
 BOT_NAME       = "TG Eth Explorer Bot"
@@ -116,6 +117,27 @@ def fmt_num(n):
         return f"{n/1_000:.1f}K"
     return str(n)
 
+# ── Etherscan clickable link helpers ─────────────────────────────────────────
+def elink_block(num):
+    return f"[#{num:,}]({ESCAN_WEB}/block/{num})"
+
+def elink_tx(tx_hash):
+    s = str(tx_hash)
+    label = f"{s[:10]}…{s[-6:]}"
+    return f"[{label}]({ESCAN_WEB}/tx/{s})"
+
+def elink_addr(addr, label=None):
+    if not addr or addr == "?":
+        return "—"
+    s = str(addr)
+    lbl = label or f"{s[:8]}…{s[-4:]}"
+    return f"[{lbl}]({ESCAN_WEB}/address/{s})"
+
+def elink_token(addr, label=None):
+    s = str(addr)
+    lbl = label or f"{s[:8]}…{s[-4:]}"
+    return f"[{lbl}]({ESCAN_WEB}/token/{s})"
+
 # ── ERC-20 helpers (via eth_call) ─────────────────────────────────────────────
 ERC20_SELECTORS = {
     "name":        "0x06fdde03",
@@ -161,7 +183,6 @@ def get_token_info(contract):
     return name, symbol, decimals, supply
 
 def get_token_balance(contract, wallet):
-    # balanceOf(address) = 0x70a08231 + 32-byte padded address
     padded = wallet[2:].zfill(64).lower()
     data   = "0x70a08231" + padded
     result = erc20_call(contract, data)
@@ -183,7 +204,7 @@ def cmd_latest(chat_id):
     block_hex = rpc("eth_blockNumber")
     latest    = to_int(block_hex)
 
-    lines = [f"📦 *Latest Block: #{latest:,}*\n"]
+    lines = [f"📦 *Latest Blocks* — tap any to open on Etherscan\n"]
     for i in range(6):
         b = rpc("eth_getBlockByNumber", [hex(latest - i), False])
         if not b:
@@ -194,10 +215,11 @@ def cmd_latest(chat_id):
         gas_u = to_int(b["gasUsed"])
         gas_l = to_int(b["gasLimit"])
         pct   = int(gas_u * 100 / gas_l) if gas_l else 0
-        miner = short(b.get("miner"), 4)
+        miner = b.get("miner", "")
         lines.append(
-            f"#`{num:,}` | {txs} txs | {age} | ⛽ {pct}% | {miner}"
+            f"{elink_block(num)} | {txs} txs | {age} | ⛽ {pct}% | {elink_addr(miner)}"
         )
+    lines.append(f"\n💡 Use `/block <number>` for full block details")
     send(chat_id, "\n".join(lines))
 
 
@@ -227,14 +249,15 @@ def cmd_block(chat_id, arg):
     base_fee = fmt_eth(b["baseFeePerGas"]) if b.get("baseFeePerGas") else "N/A (pre-EIP1559)"
     size    = to_int(b.get("size", "0x0"))
     uncles  = len(b.get("uncles", []))
+    miner   = b.get("miner", "")
 
     msg = (
-        f"📦 *Block #{num:,}*\n\n"
+        f"📦 *Block {elink_block(num)}*\n\n"
         f"🕐 Time: `{fmt_ts(b['timestamp'])}` ({time_ago(b['timestamp'])})\n"
-        f"🔑 Hash: `{b['hash']}`\n"
+        f"🔑 Hash: [{b['hash'][:20]}…{b['hash'][-6:]}]({ESCAN_WEB}/block/{b['hash']})\n"
         f"⬅️ Parent: `{b['parentHash'][:20]}…`\n"
-        f"⛏ Miner: `{b.get('miner', '?')}`\n\n"
-        f"📊 Transactions: `{txs}`\n"
+        f"⛏ Miner: {elink_addr(miner)}\n\n"
+        f"📊 Transactions: [{txs} txs]({ESCAN_WEB}/txs?block={num})\n"
         f"⛽ Gas Used: `{gas_u:,}` / `{gas_l:,}` ({gas_pct}%)\n"
         f"💸 Base Fee: `{base_fee}`\n"
         f"📏 Size: `{size:,}` bytes\n"
@@ -244,6 +267,7 @@ def cmd_block(chat_id, arg):
     if b.get("difficulty") and to_int(b["difficulty"]) > 0:
         msg += f"⚙️ Difficulty: `{to_int(b['difficulty']):,}`\n"
 
+    msg += f"\n🔗 [View full block on Etherscan]({ESCAN_WEB}/block/{num})"
     send(chat_id, msg)
 
 
@@ -261,7 +285,6 @@ def cmd_tx(chat_id, tx_hash):
         send(chat_id, f"❌ Transaction `{tx_hash[:20]}…` not found.")
         return
 
-    # Status
     if receipt:
         status = "✅ Success" if to_int(receipt.get("status", "0x0")) == 1 else "❌ Failed"
         gas_used = to_int(receipt.get("gasUsed", "0x0"))
@@ -280,26 +303,30 @@ def cmd_tx(chat_id, tx_hash):
     block_num   = to_int(tx["blockNumber"]) if tx.get("blockNumber") else None
     tx_type     = to_int(tx.get("type", "0x0"))
 
-    # EIP-1559
     max_fee     = tx.get("maxFeePerGas")
     max_prio    = tx.get("maxPriorityFeePerGas")
 
+    from_addr = tx.get("from", "")
+    to_addr   = tx.get("to", "")
+
     msg = (
         f"💳 *Transaction*\n\n"
-        f"🔑 Hash: `{tx['hash']}`\n"
+        f"🔑 Hash: {elink_tx(tx['hash'])}\n"
         f"📊 Status: {status}\n"
     )
     if block_num:
-        msg += f"📦 Block: `#{block_num:,}`\n"
+        msg += f"📦 Block: {elink_block(block_num)}\n"
     else:
         msg += f"📦 Block: `Pending`\n"
 
-    msg += (
-        f"\n👤 From: `{tx.get('from', '?')}`\n"
-        f"📬 To: `{tx.get('to') or 'Contract Creation'}`\n"
-    )
+    msg += f"\n👤 From: {elink_addr(from_addr)}\n"
+    if to_addr:
+        msg += f"📬 To: {elink_addr(to_addr)}\n"
+    else:
+        msg += f"📬 To: `Contract Creation`\n"
+
     if contract_created:
-        msg += f"🏭 Contract Created: `{contract_created}`\n"
+        msg += f"🏭 Contract Created: {elink_addr(contract_created)}\n"
 
     msg += f"\n💰 Value: `{fmt_eth(value)}`\n"
 
@@ -319,14 +346,15 @@ def cmd_tx(chat_id, tx_hash):
         f"🧾 Tx Fee: `{tx_fee:.6f} ETH`\n"
         f"📝 Logs: `{log_count}` events\n"
         f"🔢 Nonce: `{to_int(tx.get('nonce', '0x0'))}`\n"
-        f"📑 Type: `EIP-1559` " if tx_type == 2 else f"📑 Type: `Legacy`\n"
     )
+    msg += f"📑 Type: `{'EIP-1559' if tx_type == 2 else 'Legacy'}`\n"
 
     input_data = tx.get("input", "0x")
     if input_data and input_data != "0x":
         fn_selector = input_data[:10]
         msg += f"📟 Input: `{fn_selector}…` ({(len(input_data)-2)//2} bytes)\n"
 
+    msg += f"\n🔗 [View on Etherscan]({ESCAN_WEB}/tx/{tx_hash})"
     send(chat_id, msg)
 
 
@@ -351,7 +379,6 @@ def cmd_address(chat_id, addr):
 
     addr_type = "📜 Smart Contract" if is_contract else "👤 Externally Owned Account (EOA)"
 
-    # Get ETH price for USD value
     eth_usd = 0
     try:
         if ETHERSCAN_KEY:
@@ -364,7 +391,7 @@ def cmd_address(chat_id, addr):
 
     msg = (
         f"🏦 *Address Profile*\n\n"
-        f"📬 `{addr}`\n\n"
+        f"📬 {elink_addr(addr, addr)}\n\n"
         f"🔖 Type: {addr_type}\n"
         f"💰 Balance: `{balance:.6f} ETH`"
     )
@@ -375,7 +402,6 @@ def cmd_address(chat_id, addr):
     if is_contract:
         code_size = (len(code) - 2) // 2
         msg += f"📏 Bytecode Size: `{code_size:,}` bytes\n"
-        # Check if ERC-20
         try:
             sym = decode_string(erc20_call(addr, ERC20_SELECTORS["symbol"]))
             if sym:
@@ -390,7 +416,6 @@ def cmd_address(chat_id, addr):
         except Exception:
             pass
 
-    # Recent transactions via Etherscan
     if ETHERSCAN_KEY:
         try:
             txs = escan("account", "txlist", address=addr, sort="desc", page=1, offset=5)
@@ -404,23 +429,22 @@ def cmd_address(chat_id, addr):
                     if age_s < 3600: age = f"{age_s//60}m ago"
                     elif age_s < 86400: age = f"{age_s//3600}h ago"
                     else: age = f"{age_s//86400}d ago"
-                    msg += f"{direction} `{t['hash'][:18]}…` | {val:.4f} ETH | {age}\n"
+                    msg += f"{direction} {elink_tx(t['hash'])} | {val:.4f} ETH | {age}\n"
         except Exception:
             pass
 
+    msg += f"\n🔗 [View on Etherscan]({ESCAN_WEB}/address/{addr})"
     send(chat_id, msg)
 
 
 def cmd_gas(chat_id):
     action(chat_id)
 
-    # Infura gas price (fallback)
     gas_price_hex = rpc("eth_gasPrice")
     legacy_gwei = gwei(gas_price_hex)
 
     msg = f"⛽ *Gas Prices*\n\n"
 
-    # Etherscan Gas Oracle (more detailed)
     if ETHERSCAN_KEY:
         try:
             oracle = escan("gastracker", "gasoracle")
@@ -434,7 +458,6 @@ def cmd_gas(chat_id):
                 f"🚀 Fast:           `{fast:.1f} Gwei`\n\n"
                 f"📊 Base Fee (EIP-1559): `{base:.2f} Gwei`\n"
             )
-            # Estimate tx costs at standard
             eth_usd = 0
             try:
                 price_data = escan("stats", "ethprice")
@@ -456,7 +479,6 @@ def cmd_gas(chat_id):
     else:
         msg += f"📊 Current Gas Price: `{legacy_gwei:.2f} Gwei`\n"
 
-    # EIP-1559 fee history
     try:
         fee_hist = rpc("eth_feeHistory", ["0x5", "latest", [10, 50, 90]])
         if fee_hist and fee_hist.get("baseFeePerGas"):
@@ -465,6 +487,7 @@ def cmd_gas(chat_id):
     except Exception:
         pass
 
+    msg += f"\n🔗 [Gas Tracker on Etherscan]({ESCAN_WEB}/gastracker)"
     send(chat_id, msg)
 
 
@@ -482,10 +505,10 @@ def cmd_price(chat_id):
                 f"💵 USD: `${eth_usd:,.2f}`\n"
                 f"₿  BTC: `{eth_btc:.6f} BTC`\n\n"
                 f"🕐 Updated: {updated}\n"
-                f"_Source: Etherscan_"
+                f"_Source: Etherscan_\n\n"
+                f"🔗 [ETH on Etherscan]({ESCAN_WEB}/token/0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee)"
             )
         else:
-            # CoinGecko fallback (no key needed)
             r = requests.get(
                 "https://api.coingecko.com/api/v3/simple/price",
                 params={"ids": "ethereum", "vs_currencies": "usd,btc", "include_24hr_change": "true"},
@@ -524,11 +547,10 @@ def cmd_token(chat_id, contract):
             f"🔤 Symbol: `{symbol}`\n"
             f"🔢 Decimals: `{decimals}`\n"
             f"💎 Total Supply: `{supply_adj:,.2f} {symbol}`\n"
-            f"📬 Contract: `{contract}`\n"
+            f"📬 Contract: {elink_token(contract, contract)}\n"
             f"📏 Code Size: `{(len(code)-2)//2:,}` bytes\n"
         )
 
-        # Etherscan token info
         if ETHERSCAN_KEY:
             try:
                 tinfo = escan("token", "tokeninfo", contractaddress=contract)
@@ -543,7 +565,6 @@ def cmd_token(chat_id, contract):
                         msg += f"✅ Verified on Etherscan\n"
             except Exception:
                 pass
-            # Holder count fallback
             try:
                 hcount = escan("token", "tokenholdercount", contractaddress=contract)
                 if hcount:
@@ -551,6 +572,7 @@ def cmd_token(chat_id, contract):
             except Exception:
                 pass
 
+        msg += f"\n🔗 [View on Etherscan]({ESCAN_WEB}/token/{contract})"
         send(chat_id, msg)
     except Exception as e:
         send(chat_id, f"❌ Error: `{str(e)[:200]}`")
@@ -569,9 +591,10 @@ def cmd_token_balance(chat_id, args):
         balance = raw_balance / (10 ** decimals) if decimals else raw_balance
         send(chat_id,
             f"🪙 *Token Balance*\n\n"
-            f"📬 Wallet: `{wallet}`\n"
-            f"📜 Token: `{contract}`\n\n"
-            f"💰 Balance: `{balance:,.6f} {symbol}`\n"
+            f"📬 Wallet: {elink_addr(wallet, wallet)}\n"
+            f"📜 Token: {elink_token(contract, contract)}\n\n"
+            f"💰 Balance: `{balance:,.6f} {symbol}`\n\n"
+            f"🔗 [View on Etherscan]({ESCAN_WEB}/token/{contract}?a={wallet})"
         )
     except Exception as e:
         send(chat_id, f"❌ Error: `{str(e)[:200]}`")
@@ -588,7 +611,7 @@ def cmd_txlist(chat_id, addr):
         if not txs:
             send(chat_id, f"ℹ️ No transactions found for `{addr}`")
             return
-        lines = [f"📋 *Last {len(txs)} Transactions*\n`{addr[:20]}…`\n"]
+        lines = [f"📋 *Last {len(txs)} Transactions*\n{elink_addr(addr, addr)}\n"]
         for t in txs:
             direction = "📤 OUT" if t["from"].lower() == addr else "📥 IN"
             val = int(t.get("value", 0)) / 1e18
@@ -598,7 +621,8 @@ def cmd_txlist(chat_id, addr):
             elif age_s < 86400: age = f"{age_s//3600}h"
             else:               age = f"{age_s//86400}d"
             status = "✅" if t.get("isError") == "0" else "❌"
-            lines.append(f"{status} {direction} | `{t['hash'][:16]}…` | {val:.4f} ETH | {age}")
+            lines.append(f"{status} {direction} | {elink_tx(t['hash'])} | {val:.4f} ETH | {age}")
+        lines.append(f"\n🔗 [View all on Etherscan]({ESCAN_WEB}/address/{addr})")
         send(chat_id, "\n".join(lines))
     except Exception as e:
         send(chat_id, f"❌ Error: `{str(e)[:200]}`")
@@ -627,7 +651,7 @@ def cmd_contract(chat_id, addr):
 
         msg = (
             f"📜 *Contract Info*\n\n"
-            f"📬 `{addr}`\n\n"
+            f"📬 {elink_addr(addr, addr)}\n\n"
             f"📛 Name: `{name}`\n"
             f"🔧 Compiler: `{compiler}`\n"
             f"⚡ Optimized: `{'Yes' if optimized else 'No'}`\n"
@@ -636,8 +660,9 @@ def cmd_contract(chat_id, addr):
             f"📊 ABI Size: `{abi_len} chars`\n"
         )
         if proxy and impl:
-            msg += f"🔄 Proxy → Implementation: `{impl}`\n"
+            msg += f"🔄 Proxy → Implementation: {elink_addr(impl, impl)}\n"
 
+        msg += f"\n🔗 [View on Etherscan]({ESCAN_WEB}/address/{addr}#code)"
         send(chat_id, msg)
     except Exception as e:
         send(chat_id, f"❌ Error: `{str(e)[:200]}`")
@@ -673,7 +698,7 @@ def cmd_network(chat_id):
             f"🌐 *Network Status*\n\n"
             f"⛓ Network: `{chain_name}`\n"
             f"🔢 Chain ID: `{chain_id_int}`\n"
-            f"📦 Latest Block: `#{latest_num:,}`\n"
+            f"📦 Latest Block: {elink_block(latest_num)}\n"
             f"🕐 Block Time: {block_time_s}\n"
             f"⛽ Gas Price: `{gas_price:.2f} Gwei`\n"
         )
@@ -685,12 +710,8 @@ def cmd_network(chat_id):
                 msg += f"💎 ETH Supply: `{supply:,.0f} ETH`\n"
             except Exception:
                 pass
-            try:
-                tx_data = escan("stats", "dailytx", startdate="2024-01-01", enddate="2024-01-01")
-                pass
-            except Exception:
-                pass
 
+        msg += f"\n🔗 [Etherscan Network Stats]({ESCAN_WEB}/charts)"
         send(chat_id, msg)
     except Exception as e:
         send(chat_id, f"❌ Error: `{str(e)[:200]}`")
@@ -700,10 +721,10 @@ def cmd_search(chat_id, query):
     query = query.strip()
     dtype = detect_type(query)
     if dtype == "tx":
-        send(chat_id, f"🔍 Detected: Transaction hash — fetching details…")
+        send(chat_id, f"🔍 Detected: Transaction — fetching details…")
         cmd_tx(chat_id, query)
     elif dtype == "address":
-        send(chat_id, f"🔍 Detected: Ethereum address — fetching profile…")
+        send(chat_id, f"🔍 Detected: Address — fetching profile…")
         cmd_address(chat_id, query)
     elif dtype == "block":
         send(chat_id, f"🔍 Detected: Block `{query}` — fetching details…")
@@ -711,16 +732,85 @@ def cmd_search(chat_id, query):
     else:
         send(chat_id, "❌ Could not detect input type.\n\n"
              "Supported formats:\n"
-             "• Transaction hash: `0x` + 64 chars\n"
-             "• Address: `0x` + 40 chars\n"
-             "• Block number: digits (e.g. `21000000`)")
+             "• Transaction hash: `0x` + 64 hex chars\n"
+             "• Address: `0x` + 40 hex chars\n"
+             "• Block number: digits only (e.g. `21000000`)")
 
+
+# ── Usage + examples for each command ────────────────────────────────────────
+EXAMPLE_BLOCK   = "21000000"
+EXAMPLE_ADDR    = "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"  # Vitalik
+EXAMPLE_USDT    = "0xdAC17F958D2ee523a2206206994597C13D831ec7"  # USDT
+EXAMPLE_USDC    = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"  # USDC
+EXAMPLE_UNI     = "0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984"  # UNI
+EXAMPLE_TX      = "0x5c504ed432cb51138bcf09aa5e8a410dd4a1e204ef84bfed1be16dfba1b22060"
+
+USAGE = {
+    "block": (
+        "❌ Usage: `/block <number|hash>`\n\n"
+        "📖 *Examples:*\n"
+        f"• `/block {EXAMPLE_BLOCK}` — by block number\n"
+        "• `/block 0xd4e56740f876aef8c010b86a40d5f56745a118d0864d9b9bc9de6c` — by hash\n\n"
+        "💡 Tap the block number in the result to open it on Etherscan"
+    ),
+    "tx": (
+        "❌ Usage: `/tx <transaction_hash>`\n\n"
+        "📖 *Example:*\n"
+        f"`/tx {EXAMPLE_TX}`\n\n"
+        "💡 Transaction hash is `0x` followed by 64 hex characters\n"
+        "Tap the hash in the result to view full details on Etherscan"
+    ),
+    "address": (
+        "❌ Usage: `/address <0x...>`\n\n"
+        "📖 *Examples:*\n"
+        f"• `/address {EXAMPLE_ADDR}` — Vitalik Buterin\n"
+        f"• `/address {EXAMPLE_USDT}` — USDT contract\n\n"
+        "💡 Address is `0x` followed by 40 hex characters\n"
+        "Tap the address in the result to open it on Etherscan"
+    ),
+    "txlist": (
+        "❌ Usage: `/txlist <0x...>`\n\n"
+        "📖 *Example:*\n"
+        f"`/txlist {EXAMPLE_ADDR}` — Vitalik's last 10 transactions\n\n"
+        "💡 Each transaction hash in the result is clickable → opens on Etherscan"
+    ),
+    "contract": (
+        "❌ Usage: `/contract <0x...>`\n\n"
+        "📖 *Examples:*\n"
+        f"• `/contract {EXAMPLE_USDT}` — USDT (Tether)\n"
+        f"• `/contract {EXAMPLE_USDC}` — USDC (Circle)\n\n"
+        "💡 Shows compiler version, source verification status, and ABI size"
+    ),
+    "token": (
+        "❌ Usage: `/token <contract_address>`\n\n"
+        "📖 *Examples:*\n"
+        f"• `/token {EXAMPLE_USDT}` — USDT (Tether)\n"
+        f"• `/token {EXAMPLE_USDC}` — USDC\n"
+        f"• `/token {EXAMPLE_UNI}` — UNI (Uniswap)\n\n"
+        "💡 Shows name, symbol, decimals, total supply, and holder count"
+    ),
+    "tokenbalance": (
+        "❌ Usage: `/tokenbalance <contract> <wallet>`\n\n"
+        "📖 *Example:*\n"
+        f"`/tokenbalance {EXAMPLE_USDT} {EXAMPLE_ADDR}`\n"
+        "↑ USDT balance of Vitalik's address\n\n"
+        "💡 First arg = token contract, second arg = wallet address"
+    ),
+    "search": (
+        "❌ Usage: `/search <tx_hash|address|block_number>`\n\n"
+        "📖 *Examples:*\n"
+        f"• `/search {EXAMPLE_BLOCK}` — block lookup\n"
+        f"• `/search {EXAMPLE_ADDR}` — address lookup\n"
+        f"• `/search {EXAMPLE_TX}` — transaction lookup\n\n"
+        "💡 Auto-detects type from format — no need to specify"
+    ),
+}
 
 # ── Main message processor ────────────────────────────────────────────────────
 HELP_TEXT = (
     "🔍 *ETH Explorer Bot — Commands*\n\n"
-    "`/latest` — Latest blocks\n"
-    "`/block <number|hash>` — Block details\n"
+    "`/latest` — Latest 6 blocks (clickable → Etherscan)\n"
+    "`/block <number|hash>` — Full block details\n"
     "`/tx <hash>` — Transaction details\n"
     "`/address <addr>` — Address profile & balance\n"
     "`/txlist <addr>` — Last 10 transactions\n"
@@ -731,12 +821,17 @@ HELP_TEXT = (
     "`/price` — ETH price in USD\n"
     "`/network` — Network stats\n"
     "`/search <anything>` — Auto-detect & look up\n\n"
-    "💡 *Tip:* `/search` accepts tx hash, address or block number — it figures out the type automatically."
+    "💡 *Tip:* All blocks, addresses, and tx hashes are clickable links → open directly on Etherscan\n\n"
+    f"📖 *Quick examples:*\n"
+    f"• `/block {EXAMPLE_BLOCK}`\n"
+    f"• `/address {EXAMPLE_ADDR}` (Vitalik)\n"
+    f"• `/token {EXAMPLE_USDT}` (USDT)"
 )
 
 WELCOME = (
     "👋 Welcome to *TG Eth Explorer Bot*!\n\n"
-    "Explore the Ethereum blockchain directly in Telegram.\n\n"
+    "Explore the Ethereum blockchain directly in Telegram.\n"
+    "All blocks, addresses, and transactions link directly to Etherscan.\n\n"
     + HELP_TEXT
 )
 
@@ -767,37 +862,37 @@ def process(update):
             cmd_latest(chat_id)
         elif cmd == "block":
             if not arg:
-                send(chat_id, "❌ Usage: `/block <number|hash>`")
+                send(chat_id, USAGE["block"])
             else:
                 cmd_block(chat_id, arg)
         elif cmd == "tx":
             if not arg:
-                send(chat_id, "❌ Usage: `/tx <transaction_hash>`")
+                send(chat_id, USAGE["tx"])
             else:
                 cmd_tx(chat_id, arg)
         elif cmd == "address":
             if not arg:
-                send(chat_id, "❌ Usage: `/address <0x...>`")
+                send(chat_id, USAGE["address"])
             else:
                 cmd_address(chat_id, arg)
         elif cmd == "txlist":
             if not arg:
-                send(chat_id, "❌ Usage: `/txlist <0x...>`")
+                send(chat_id, USAGE["txlist"])
             else:
                 cmd_txlist(chat_id, arg)
         elif cmd == "contract":
             if not arg:
-                send(chat_id, "❌ Usage: `/contract <0x...>`")
+                send(chat_id, USAGE["contract"])
             else:
                 cmd_contract(chat_id, arg)
         elif cmd == "token":
             if not arg:
-                send(chat_id, "❌ Usage: `/token <contract_address>`")
+                send(chat_id, USAGE["token"])
             else:
                 cmd_token(chat_id, arg)
         elif cmd == "tokenbalance":
             if not arg:
-                send(chat_id, "❌ Usage: `/tokenbalance <contract> <wallet>`")
+                send(chat_id, USAGE["tokenbalance"])
             else:
                 cmd_token_balance(chat_id, arg)
         elif cmd == "gas":
@@ -808,9 +903,9 @@ def process(update):
             cmd_network(chat_id)
         elif cmd == "search":
             if not arg:
-                send(chat_id, "❌ Usage: `/search <tx_hash|address|block_number>`")
+                send(chat_id, USAGE["search"])
             else:
-                cmd_search(chat_id, arg)
+                cmd_search(chat_id, query=arg)
     except Exception as e:
         send(chat_id, f"❌ Error: `{str(e)[:200]}`")
 
@@ -888,8 +983,8 @@ def setup_page_html(host):
     h += "</div>"
     h += "<div class='card'>"
     h += "<h2><span class='sn'>3</span>Test Your Bot</h2>"
-    h += "<p>Send <code>/latest</code> to see the latest Ethereum blocks. Send <code>/price</code> for the ETH price.</p>"
-    h += "<p>Try <code>/search 0x...</code> with any transaction hash, address, or block number.</p>"
+    h += "<p>Send <code>/latest</code> to see the latest Ethereum blocks — each block is a clickable link to Etherscan.</p>"
+    h += "<p>Try <code>/block 21000000</code>, <code>/address 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045</code> (Vitalik), or <code>/token 0xdAC17F958D2ee523a2206206994597C13D831ec7</code> (USDT).</p>"
     h += "</div>"
     h += "<footer>"
     h += "<p>" + BOT_EMOJI + " " + BOT_NAME + " &middot; <a href='" + GITHUB_REPO + "' target='_blank'>View on GitHub</a></p>"
