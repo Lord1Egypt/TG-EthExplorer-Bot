@@ -13,8 +13,11 @@ ETHERSCAN_KEY  = os.environ.get("ETHERSCAN_API_KEY", "")
 NETWORK        = os.environ.get("NETWORK", "mainnet")  # mainnet | sepolia | polygon
 
 INFURA_URL     = f"https://{NETWORK}.infura.io/v3/{INFURA_KEY}"
-ESCAN_URL      = "https://api.etherscan.io/api"
+ESCAN_URL      = "https://api.etherscan.io/v2/api"
 ESCAN_WEB      = "https://etherscan.io"
+
+CHAIN_IDS = {"mainnet": 1, "sepolia": 11155111, "polygon": 137}
+ESCAN_CHAIN_ID = CHAIN_IDS.get(NETWORK, 1)
 TG             = f"https://api.telegram.org/bot{TOKEN}"
 
 BOT_NAME       = "TG Eth Explorer Bot"
@@ -52,7 +55,7 @@ def rpc(method, params=None):
 
 # ── Etherscan REST API ────────────────────────────────────────────────────────
 def escan(module, action, **params):
-    p = {"module": module, "action": action, "apikey": ETHERSCAN_KEY or "YourApiKeyToken"}
+    p = {"chainid": ESCAN_CHAIN_ID, "module": module, "action": action, "apikey": ETHERSCAN_KEY or "YourApiKeyToken"}
     p.update(params)
     r = requests.get(ESCAN_URL, params=p, timeout=12)
     data = r.json()
@@ -252,7 +255,7 @@ def cmd_block(chat_id, arg):
     miner   = b.get("miner", "")
 
     msg = (
-        f"📦 *Block {elink_block(num)}*\n\n"
+        f"📦 *Block* {elink_block(num)}\n\n"
         f"🕐 Time: `{fmt_ts(b['timestamp'])}` ({time_ago(b['timestamp'])})\n"
         f"🔑 Hash: [{b['hash'][:20]}…{b['hash'][-6:]}]({ESCAN_WEB}/block/{b['hash']})\n"
         f"⬅️ Parent: `{b['parentHash'][:20]}…`\n"
